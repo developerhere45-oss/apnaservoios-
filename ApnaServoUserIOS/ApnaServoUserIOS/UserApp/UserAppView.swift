@@ -2811,6 +2811,14 @@ struct BookingConfirmedScreen: View {
                 BookingFlowTopBar(booking: store.latestBooking, backAction: { store.selectTab(.home) })
             }
             ScrollView(showsIndicators: false) {
+                if !store.bookingAlertsEnabled {
+                    Button {
+                        Task { await store.enableBookingNotifications() }
+                    } label: {
+                        Label("Get booking and partner updates", systemImage: "bell")
+                    }
+                    .padding(.vertical, 8)
+                }
                 if let booking = store.latestBooking {
                     if showsConfirmation && booking.status == "pending" {
                         BookingConfirmationSplash(booking: booking)

@@ -21,6 +21,7 @@ enum APIError: LocalizedError {
     case invalidURL
     case unauthorized(String)
     case badResponse(String)
+    case unavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -30,7 +31,7 @@ enum APIError: LocalizedError {
             return "Backend URL invalid."
         case .unauthorized(let message):
             return message
-        case .badResponse(let message):
+        case .badResponse(let message), .unavailable(let message):
             return message
         }
     }
@@ -41,7 +42,7 @@ actor APIClient {
     private let baseURLs: [URL]
     private let session: URLSession
 
-    init(baseURLs: [URL] = [AppConfig.apiBaseURL], session: URLSession = .shared) {
+    init(baseURLs: [URL] = [AppConfig.apiBaseURL, AppConfig.backupAPIBaseURL], session: URLSession = .shared) {
         let resolvedBaseURLs = baseURLs.isEmpty ? [AppConfig.apiBaseURL] : baseURLs
         self.baseURLs = resolvedBaseURLs
         self.activeBaseURL = resolvedBaseURLs[0]
@@ -376,7 +377,7 @@ actor APIClient {
         var lastError: Error?
         var requestToken = resolvedToken
         var refreshedExpiredToken = false
-        let ordered = [activeBaseURL] + baseURLs.filter { $0 != activeBaseURL }
+        let ordered = method == "GET" ? [activeBaseURL] + baseURLs.filter { $0 != activeBaseURL } : [baseURLs[0]]
         for baseURL in ordered {
             do {
                 let value: T = try await execute(baseURL: baseURL, path: path, method: method, token: requestToken, body: body)
@@ -393,18 +394,18 @@ actor APIClient {
                         let value: T = try await execute(baseURL: baseURL, path: path, method: method, token: requestToken, body: body)
                         activeBaseURL = baseURL
                         return value
-                    } catch {
-                        lastError = error
-                    }
+                    } catch APIError.unavailable(let message) {
+                        lastError = APIError.unavailable(message)
+                    } catch { throw error }
                 } else {
                     lastError = APIError.unauthorized("Your session has expired. Please sign in again.")
                 }
                 #else
                 lastError = APIError.unauthorized("Your session has expired. Please sign in again.")
                 #endif
-            } catch {
-                lastError = error
-            }
+            } catch APIError.unavailable(let message) {
+                lastError = APIError.unavailable(message)
+            } catch { throw error }
         }
         throw lastError ?? APIError.badResponse("Backend not reachable.")
     }
@@ -415,15 +416,15 @@ actor APIClient {
         body: [String: Any]? = nil
     ) async throws -> T {
         var lastError: Error?
-        let ordered = [activeBaseURL] + baseURLs.filter { $0 != activeBaseURL }
+        let ordered = method == "GET" ? [activeBaseURL] + baseURLs.filter { $0 != activeBaseURL } : [baseURLs[0]]
         for baseURL in ordered {
             do {
                 let value: T = try await execute(baseURL: baseURL, path: path, method: method, token: "", body: body)
                 activeBaseURL = baseURL
                 return value
-            } catch {
-                lastError = error
-            }
+            } catch APIError.unavailable(let message) {
+                lastError = APIError.unavailable(message)
+            } catch { throw error }
         }
         throw lastError ?? APIError.badResponse("Backend not reachable.")
     }
@@ -454,6 +455,7 @@ actor APIClient {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            try Task.checkCancellation()
             throw networkErrorMessage(for: error)
         }
         guard let http = response as? HTTPURLResponse else {
@@ -469,6 +471,9 @@ actor APIClient {
                 default: message = "OTP service is temporarily unavailable. Please try again shortly."
                 }
                 throw APIError.badResponse(message)
+            }
+            if [502, 503, 504].contains(http.statusCode) {
+                throw APIError.unavailable("Service is temporarily unavailable. Please try again shortly.")
             }
             if http.statusCode == 401 {
                 throw APIError.unauthorized("Your session has expired. Please sign in again.")
@@ -488,13 +493,13 @@ actor APIClient {
         let code = (error as? URLError)?.code
         switch code {
         case .notConnectedToInternet, .networkConnectionLost:
-            return .badResponse("No internet connection. Check your network and try again.")
+            return .unavailable("No internet connection. Check your network and try again.")
         case .timedOut:
-            return .badResponse("The server is taking too long to respond. Please try again.")
+            return .unavailable("The server is taking too long to respond. Please try again.")
         case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
-            return .badResponse("Sign-in service is unavailable right now. Please try again shortly.")
+            return .unavailable("Sign-in service is unavailable right now. Please try again shortly.")
         default:
-            return .badResponse("Could not reach the service. Check your connection and try again.")
+            return .unavailable("Could not reach the service. Check your connection and try again.")
         }
     }
 
@@ -670,21 +675,11 @@ final class AppNotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func requestPermissionIfNeeded() async -> Bool {
+    func registerIfAuthorized() async -> Bool {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        switch settings.authorizationStatus {
-        case .notDetermined:
-            return await requestPermission()
-        case .authorized, .provisional, .ephemeral:
-            await MainActor.run {
-                UIApplication.shared.registerForRemoteNotifications()
-            }
-            return true
-        case .denied:
-            return false
-        @unknown default:
-            return false
-        }
+        guard [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus) else { return false }
+        await MainActor.run { UIApplication.shared.registerForRemoteNotifications() }
+        return true
     }
 
     func setAPNSToken(_ deviceToken: Data) {

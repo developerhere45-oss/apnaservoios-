@@ -2,6 +2,7 @@ import Foundation
 
 enum AppConfig {
     static let apiBaseURL = URL(string: "https://apnaservobk-98gz.onrender.com/api")!
+    static let backupAPIBaseURL = URL(string: "https://apnaservobk-netx.onrender.com/api")!
     static let socketURL = URL(string: "https://apnaservobk-98gz.onrender.com")!
     static let privacyPolicyURL = URL(string: "https://apnaservo.com/privacy-policy")!
     static let termsURL = URL(string: "https://apnaservo.com/terms-and-conditions")!

@@ -67,6 +67,7 @@ final class UserAppStore: ObservableObject {
     @Published private(set) var loginOTPExpiresAt: Date?
     @Published var showDateSheet = false
     @Published var showTimeSheet = false
+    @Published private(set) var bookingAlertsEnabled = false
     @Published var showSettingsSheet = false
     @Published var showEditProfileSheet = false
     @Published var showLegalSheet = false
@@ -1865,8 +1866,9 @@ final class UserAppStore: ObservableObject {
     }
 
     func configureAppServices() {
-        notificationService.configure()
         Task {
+            bookingAlertsEnabled = await notificationService.registerIfAuthorized()
+            guard bookingAlertsEnabled else { return }
             let fcmToken = await notificationService.refreshFCMToken()
             if isLoggedIn, !fcmToken.isEmpty {
                 try? await api.saveFCMToken(fcmToken, token: apiToken)
@@ -1876,6 +1878,7 @@ final class UserAppStore: ObservableObject {
 
     func enableBookingNotifications() async {
         let granted = await notificationService.requestPermission()
+        bookingAlertsEnabled = granted
         guard granted else {
             toastMessage = "Notifications are off. You can enable them in iPhone Settings."
             return

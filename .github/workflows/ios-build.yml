@@ -26,6 +26,16 @@ jobs:
             -project ApnaServoUserIOS/ApnaServoUserIOS.xcodeproj \
             -scheme ApnaServoUserIOS \
             -configuration Debug \
+            -derivedDataPath "$RUNNER_TEMP/ApnaServoBuild" \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
             build
+      - name: Launch customer app on iPhone simulator
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime,items in sorted(devices.items(),reverse=True) if ".iOS-" in runtime for d in items if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$RUNNER_TEMP/ApnaServoBuild/Build/Products/Debug-iphonesimulator/ApnaServoUserIOS.app"
+          xcrun simctl launch "$device" com.apnaservo.userios
+          sleep 5
+          xcrun simctl terminate "$device" com.apnaservo.userios
