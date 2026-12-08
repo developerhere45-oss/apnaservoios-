@@ -74,17 +74,17 @@ actor APIClient {
         )
     }
 
-    func upsertUserProfile(_ profile: UserProfile, fcmToken: String, token: String) async throws {
-        let body: [String: Any] = [
+    func upsertUserProfile(_ profile: UserProfile, city: String, fcmToken: String, token: String) async throws {
+        var body: [String: Any] = [
             "name": profile.name,
             "phone": profile.phone,
             "email": profile.email,
             "address": profile.address,
-            "city": AppConfig.defaultCity,
             "lat": profile.lat,
             "lng": profile.lng,
             "fcmToken": fcmToken
         ]
+        if !city.isEmpty { body["city"] = city }
         let _: EmptyResponse = try await request(path: "/users/profile", method: "POST", token: token, body: body)
     }
 
@@ -206,13 +206,9 @@ actor APIClient {
 
     func createBooking(service: ServiceItem, draft: BookingDraft, profile: UserProfile, city: String, fcmToken: String, requestID: String, commercial: Bool, token: String) async throws -> Booking {
         let amount = draft.cleaningPrice ?? service.price
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "bookingId": requestID,
             "bookingCode": requestID,
-            "bookingType": draft.isScheduled ? "scheduled" : "instant",
-            "scheduledDate": draft.isScheduled ? draft.scheduledDateLabel : "",
-            "scheduledSlot": draft.isScheduled ? draft.visitSlot : "",
-            "requestedPartnerId": draft.requestedPartnerID.trimmingCharacters(in: .whitespacesAndNewlines),
             "serviceCategory": service.id,
             "serviceName": service.name,
             "serviceTier": draft.tier.rawValue,
@@ -220,7 +216,7 @@ actor APIClient {
             "problem": draft.problem,
             "address": draft.address,
             "location": draft.address,
-            "city": city.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? AppConfig.defaultCity : city,
+            "city": city,
             "lat": draft.lat,
             "lng": draft.lng,
             "defaultAmount": amount,
@@ -233,6 +229,7 @@ actor APIClient {
             "userFcmToken": fcmToken,
             "commercial": commercial
         ]
+        draft.applyVisitOptions(to: &body)
         let envelope: BookingEnvelope = try await request(path: "/bookings", method: "POST", token: token, body: body)
         guard let booking = envelope.booking else {
             throw APIError.badResponse("Booking confirmation was missing. Please retry safely.")

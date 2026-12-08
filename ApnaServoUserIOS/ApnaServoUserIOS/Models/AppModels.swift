@@ -298,6 +298,30 @@ struct RemoteAppConfiguration: Codable {
     let features: [String: RemoteFeature]
     let services: [String: RemoteServiceAvailability]
     let serviceAreas: [ServiceArea]?
+    let forms: [String: ServiceForm]?
+}
+
+struct ServiceForm: Codable {
+    let version: Int
+    let fields: [Field]
+
+    struct Field: Codable, Identifiable {
+        let id: String
+        let label: String
+        let type: String
+        let required: Bool
+        let visible: Bool
+        let placeholder: String
+        let defaultValue: String
+        let options: [String]
+        let helpText: String
+        let validation: Validation
+
+        struct Validation: Codable {
+            let minLength: Int
+            let maxLength: Int
+        }
+    }
 }
 
 struct ServiceArea: Codable {
@@ -444,6 +468,17 @@ struct BookingDraft: Hashable {
     var visitSlot = ""
     var requestedPartnerID = ""
     var cleaningPrice: Int?
+    var formAnswers: [String: String] = [:]
+    var formVersion: Int?
+
+    func applyVisitOptions(to body: inout [String: Any]) {
+        body["bookingType"] = isScheduled ? "scheduled" : "instant"
+        body["scheduledDate"] = isScheduled ? scheduledDateLabel : ""
+        body["scheduledSlot"] = isScheduled ? visitSlot : ""
+        body["requestedPartnerId"] = requestedPartnerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        body["formAnswers"] = formAnswers
+        if let formVersion { body["formConfigVersion"] = formVersion }
+    }
 
     static var serviceCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)

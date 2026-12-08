@@ -13,6 +13,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Verify customer booking contract
+        run: |
+          swiftc ApnaServoUserIOS/ApnaServoUserIOS/App/AppConfig.swift \
+            ApnaServoUserIOS/ApnaServoUserIOS/Models/AppModels.swift \
+            ApnaServoUserIOS/Tests/BookingContractChecks.swift -o "$RUNNER_TEMP/booking-checks"
+          "$RUNNER_TEMP/booking-checks"
       - name: Build customer app
         run: |
           set -o pipefail

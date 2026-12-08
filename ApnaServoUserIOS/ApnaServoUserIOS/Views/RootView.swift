@@ -299,7 +299,7 @@ private final class UserNetworkMonitor: ObservableObject {
             return
         }
         do {
-            var request = URLRequest(url: URL(string: "https://apnaservobk-1.onrender.com/health")!)
+            var request = URLRequest(url: AppConfig.socketURL.appendingPathComponent("health"))
             request.timeoutInterval = 10
             let (_, response) = try await URLSession.shared.data(for: request)
             isOffline = (response as? HTTPURLResponse)?.statusCode != 200

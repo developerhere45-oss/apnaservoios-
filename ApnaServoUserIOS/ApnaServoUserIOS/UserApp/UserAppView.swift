@@ -1411,11 +1411,12 @@ private struct ServiceSearchOverlay: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(AppTheme.ink)
 
-                if results.isEmpty {
+                let matches = results
+                if matches.isEmpty {
                     EmptyState(title: "No service found", subtitle: "Try another service name.")
                 } else {
                     VStack(spacing: 8) {
-                        ForEach(results) { service in
+                        ForEach(matches) { service in
                             searchResult(service)
                         }
                     }
@@ -1443,7 +1444,8 @@ private struct ServiceSearchOverlay: View {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matches: [ServiceItem]
         if clean.isEmpty {
-            matches = popularIDs.map { ServiceCatalog.service(id: $0) }
+            let available = store.services
+            matches = popularIDs.compactMap { id in available.first { $0.id == id } }
         } else {
             matches = store.services.filter {
                 $0.name.lowercased().contains(clean)
@@ -2249,6 +2251,16 @@ struct BookingDetailsScreen: View {
                             .autocorrectionDisabled()
                     }
                     .androidCard()
+                    if !store.bookingFields.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(store.bookingFields) { field in
+                                BookingFormInput(field: field, answer: Binding(
+                                    get: { store.draft.formAnswers[field.id] ?? field.defaultValue },
+                                    set: { store.draft.formAnswers[field.id] = $0 }
+                                ))
+                            }
+                        }.androidCard()
+                    }
                     ProblemDetailsCard()
                     AddressSelectionCard()
                     Button("Confirm Booking") {
@@ -2261,6 +2273,38 @@ struct BookingDetailsScreen: View {
             }
         }
         .background(AppTheme.bg)
+    }
+}
+
+private struct BookingFormInput: View {
+    let field: ServiceForm.Field
+    @Binding var answer: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(field.required ? field.label + " *" : field.label).font(.headline)
+            if ["singleSelect", "radio"].contains(field.type) && !field.options.isEmpty {
+                Picker(field.label, selection: $answer) {
+                    Text("Choose an option").tag("")
+                    ForEach(field.options, id: \.self) { Text($0).tag($0) }
+                }.labelsHidden()
+            } else if field.type == "multiSelect" && !field.options.isEmpty {
+                ForEach(field.options, id: \.self) { option in
+                    Toggle(option, isOn: Binding(get: { answer.components(separatedBy: ", ").contains(option) }, set: { on in
+                        var values = answer.components(separatedBy: ", ").filter { !$0.isEmpty && $0 != option }
+                        if on { values.append(option) }
+                        answer = values.joined(separator: ", ")
+                    }))
+                }
+            } else if field.type == "checkbox" {
+                Toggle(field.label, isOn: Binding(get: { answer == "Yes" }, set: { answer = $0 ? "Yes" : "No" }))
+            } else {
+                TextField(field.placeholder.isEmpty ? field.label : field.placeholder, text: $answer, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .keyboardType(field.type == "phone" ? .phonePad : field.type == "number" ? .decimalPad : field.type == "email" ? .emailAddress : .default)
+            }
+            if !field.helpText.isEmpty { Text(field.helpText).font(.footnote).foregroundStyle(AppTheme.muted) }
+        }
     }
 }
 
@@ -3803,7 +3847,7 @@ struct ProfileScreen: View {
             HStack(spacing: 10) {
                 profileStat("Bookings", "\(store.bookings.count)")
                 profileStat("Active", "\(store.activeBookings.count)")
-                profileStat("City", AppConfig.defaultCity)
+                profileStat("Service area", store.profileAreaName.isEmpty ? "Select an address" : store.profileAreaName)
             }
         }
         .androidCard(padding: 16, radius: 22, border: AppTheme.roseSoft, shadow: 4)

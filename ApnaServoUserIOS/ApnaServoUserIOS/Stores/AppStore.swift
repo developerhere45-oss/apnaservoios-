@@ -367,6 +367,30 @@ final class UserAppStore: ObservableObject {
         }
     }
 
+    var profileAreaName: String {
+        guard startupLocationPhase == .detected else { return "" }
+        return matchingArea(lat: profile.lat, lng: profile.lng)?.name ?? ""
+    }
+
+    var bookingFields: [ServiceForm.Field] {
+        remoteAppControl?.config.forms?[selectedService.id]?.fields.filter(\.visible) ?? []
+    }
+
+    private func validateBookingFields() -> Bool {
+        for field in bookingFields {
+            let value = (draft.formAnswers[field.id] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
+            if field.required && value.isEmpty {
+                toastMessage = "Please complete \(field.label)."
+                return false
+            }
+            if !value.isEmpty && (value.count < field.validation.minLength || value.count > min(500, field.validation.maxLength)) {
+                toastMessage = "Check the answer for \(field.label)."
+                return false
+            }
+        }
+        return true
+    }
+
     var isOutsideServiceArea: Bool {
         startupLocationPhase == .detected && remoteAppControl?.config.serviceAreas != nil
             && matchingArea(lat: profile.lat, lng: profile.lng) == nil
@@ -539,7 +563,7 @@ final class UserAppStore: ObservableObject {
                     }
                     secureStore.set(token, for: tokenKey)
                     authToken = token
-                    try await api.upsertUserProfile(profile, fcmToken: notificationService.fcmToken, token: token)
+                    try await api.upsertUserProfile(profile, city: profileAreaName, fcmToken: notificationService.fcmToken, token: token)
                     startupLocationPhase = .idle
                     startupManualAddress = ""
                     isStartupManualEntry = false
@@ -675,7 +699,7 @@ final class UserAppStore: ObservableObject {
             return
         }
         do {
-            try await api.upsertUserProfile(profile, fcmToken: notificationService.fcmToken, token: apiToken)
+            try await api.upsertUserProfile(profile, city: profileAreaName, fcmToken: notificationService.fcmToken, token: apiToken)
             showEditProfileSheet = false
             toastMessage = "Profile updated successfully."
         } catch {
@@ -875,14 +899,11 @@ final class UserAppStore: ObservableObject {
     private func completeStartupLocationGate() {
         navigate(.home, remember: false)
         Task {
-            // Ask for booking notifications only after the location prompt has
-            // completed so iOS never has two permission dialogs competing.
             await openPendingNotificationDeepLinkIfNeeded()
         }
     }
 
     func openService(_ service: ServiceItem) {
-        let origin = screen
         selectedService = service
         if assistanceEnabled {
             exploredServices.insert(service.id)
@@ -898,11 +919,8 @@ final class UserAppStore: ObservableObject {
                 token: apiToken
             )
         }
-        Task {
-            await refreshAppControl()
-            guard screen == origin, selectedService.id == service.id else { return }
-            openServiceUsingCurrentControl(service)
-        }
+        openServiceUsingCurrentControl(service)
+        Task { await refreshAppControl() }
     }
 
     func refreshAppControl() async {
@@ -1046,6 +1064,7 @@ final class UserAppStore: ObservableObject {
     }
 
     func continueToConfirm() {
+        guard validateBookingFields() else { return }
         if selectedService.id == "laundry" && selectedLaundryItems.isEmpty {
             toastMessage = "Please select at least one laundry item."
             return
@@ -1137,6 +1156,21 @@ final class UserAppStore: ObservableObject {
         isBookingSubmitting = true
         let issue = bookingRequestDetails()
         var networkDraft = draft
+        guard serviceIsBookable(selectedService) else {
+            toastMessage = serviceUnavailableMessage(for: selectedService)
+            isBookingSubmitting = false
+            return
+        }
+        if let rule = serviceRules[Self.normalizedServiceKey(selectedService.id)], rule.isActiveNow, rule.status != .available {
+            toastMessage = rule.message.isEmpty ? "This service is currently unavailable." : rule.message
+            isBookingSubmitting = false
+            return
+        }
+        guard validateBookingFields() else { isBookingSubmitting = false; return }
+        networkDraft.formVersion = remoteAppControl?.config.forms?[selectedService.id]?.version
+        networkDraft.formAnswers = bookingFields.reduce(into: [:]) { result, field in
+            result[field.id] = draft.formAnswers[field.id] ?? field.defaultValue
+        }
         networkDraft.problem = issue
         networkDraft.address = address
         let service = selectedService
@@ -1157,8 +1191,8 @@ final class UserAppStore: ObservableObject {
         }
         bookingRequestID = requestID
         Task {
+            defer { isBookingSubmitting = false }
             do {
-                defer { isBookingSubmitting = false }
                 if manual {
                     guard let point = await locationService.coordinate(for: address) else {
                         toastMessage = "Could not locate this address. Check the PIN and city or use current location."
@@ -1198,7 +1232,6 @@ final class UserAppStore: ObservableObject {
             } catch {
                 toastMessage = error.localizedDescription
             }
-            isBookingSubmitting = false
         }
     }
 
@@ -1546,7 +1579,10 @@ final class UserAppStore: ObservableObject {
         isRefreshingNotifications = true
         defer { isRefreshingNotifications = false }
         do {
-            notifications = try await api.fetchNotifications(token: apiToken)
+            let owner = profile
+            let items = try await api.fetchNotifications(token: apiToken)
+            guard isLoggedIn, profile.phone == owner.phone, profile.email == owner.email else { return }
+            if notifications != items { notifications = items }
         } catch {
             // Keep visible notification state on a temporary network failure.
         }
@@ -1643,19 +1679,15 @@ final class UserAppStore: ObservableObject {
     func openCommercialService(_ title: String, serviceId: String) {
         selectedCommercialServiceTitle = title
         selectedCommercialServiceId = serviceId
-        Task {
-            await refreshAppControl()
-            guard commercialControlAllowsBooking() else { return }
-            openServiceUsingCurrentControl(ServiceCatalog.service(id: serviceId), commercial: true)
-        }
+        guard commercialControlAllowsBooking() else { return }
+        openServiceUsingCurrentControl(ServiceCatalog.service(id: serviceId), commercial: true)
+        Task { await refreshAppControl() }
     }
 
     func openCommercialServices() {
-        Task {
-            await refreshAppControl()
-            guard commercialControlAllowsBooking() else { return }
-            navigate(.commercial)
-        }
+        guard commercialControlAllowsBooking() else { return }
+        navigate(.commercial)
+        Task { await refreshAppControl() }
     }
 
     private func commercialControlAllowsBooking() -> Bool {
@@ -1808,6 +1840,8 @@ final class UserAppStore: ObservableObject {
         isStartupManualEntry = false
         latestBooking = nil
         bookings = []
+        notifications = []
+        bookingChatMessages = []
         supportMessages = [
             ChatMessage(id: "support-welcome", bookingId: "support", bookingCode: "", senderRole: "support", senderName: "ApnaServo Support", message: "Namaste! How can I help you today?", clientMessageId: "", deliveryStatus: "sent", createdAtMillis: Int64(Date().timeIntervalSince1970 * 1000))
         ]
@@ -1968,7 +2002,7 @@ final class UserAppStore: ObservableObject {
     @discardableResult
     private func syncUserProfile(showError: Bool = false) async -> Bool {
         do {
-            try await api.upsertUserProfile(profile, fcmToken: notificationService.fcmToken, token: apiToken)
+            try await api.upsertUserProfile(profile, city: profileAreaName, fcmToken: notificationService.fcmToken, token: apiToken)
             return true
         } catch {
             if showError {
