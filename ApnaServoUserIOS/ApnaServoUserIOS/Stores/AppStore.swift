@@ -1387,7 +1387,7 @@ final class UserAppStore: ObservableObject {
                     message: counterOfferMessage.trimmingCharacters(in: .whitespacesAndNewlines),
                     token: apiToken
                 )
-                if current != updated { latestBooking = updated }
+                latestBooking = updated
                 upsertBooking(updated)
                 toastMessage = "Counter offer sent to the partner."
                 await refreshBookings()
@@ -1921,8 +1921,8 @@ final class UserAppStore: ObservableObject {
                 }
             }
             if let current = latestBooking,
-               let updated = liveBookings.first(where: { $0.id == current.id || $0.bookingCode == current.bookingCode }) {
-                latestBooking = updated
+               let updated = liveBookings.first(where: { $0.id == current.id || (!current.bookingCode.isEmpty && $0.bookingCode == current.bookingCode) }) {
+                if current != updated { latestBooking = updated }
             } else if latestBooking == nil {
                 latestBooking = liveBookings.first { !["completed", "cancelled", "rejected"].contains($0.status) }
             }
