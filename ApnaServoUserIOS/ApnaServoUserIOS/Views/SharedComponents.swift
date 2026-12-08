@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import UIKit
 
 enum AppTheme {
@@ -57,34 +58,44 @@ extension Color {
     }
 }
 
-enum AndroidAsset {
-    private static let imageCache = NSCache<NSString, UIImage>()
+private actor AndroidAsset {
+    static let shared = AndroidAsset()
+    private let cache = NSCache<NSString, UIImage>()
 
-    static func image(_ name: String) -> UIImage? {
-        let key = name as NSString
-        if let cached = imageCache.object(forKey: key) { return cached }
-        for fileExtension in ["png", "jpg", "jpeg"] {
-            if let url = Bundle.main.url(forResource: name, withExtension: fileExtension, subdirectory: "ImportedAndroidAssets"),
-               let image = UIImage(contentsOfFile: url.path) {
-                imageCache.setObject(image, forKey: key)
+    init() {
+        cache.totalCostLimit = 36 * 1024 * 1024
+    }
+
+    func image(_ name: String, maxPixels: Int) -> UIImage? {
+        let key = "\(name)-\(maxPixels)" as NSString
+        if let image = cache.object(forKey: key) { return image }
+        for ext in ["png", "jpg", "jpeg"] {
+            guard let url = Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "ImportedAndroidAssets"),
+                  let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { continue }
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                                            kCGImageSourceCreateThumbnailWithTransform: true,
+                                            kCGImageSourceShouldCacheImmediately: true]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                let image = UIImage(cgImage: cg)
+                cache.setObject(image, forKey: key, cost: cg.bytesPerRow * cg.height)
                 return image
             }
         }
-        if let image = UIImage(named: name) {
-            imageCache.setObject(image, forKey: key)
-            return image
-        }
-        return nil
+        return UIImage(named: name)
     }
 }
 
 struct AndroidAssetImage: View {
     let name: String
     var contentMode: ContentMode = .fit
+    var maxPixels = 1200
+    @State private var loaded: UIImage?
+    @State private var loadedName = ""
 
     var body: some View {
         Group {
-            if let image = AndroidAsset.image(name) {
+            if loadedName == name, let image = loaded {
                 Image(uiImage: image)
                     .resizable()
                     .interpolation(.high)
@@ -97,6 +108,13 @@ struct AndroidAssetImage: View {
                         .foregroundStyle(AppTheme.rose)
                 }
             }
+        }
+        .task(id: "\(name)-\(maxPixels)") {
+            guard !Task.isCancelled else { return }
+            let image = await AndroidAsset.shared.image(name, maxPixels: maxPixels)
+            guard !Task.isCancelled else { return }
+            loaded = image
+            loadedName = name
         }
     }
 }
@@ -244,7 +262,7 @@ struct ServiceLogo: View {
             } else {
                 Color.clear
             }
-            AndroidAssetImage(name: serviceLogoAsset(service), contentMode: .fit)
+            AndroidAssetImage(name: serviceLogoAsset(service), contentMode: .fit, maxPixels: Int(size * 3))
                 .frame(
                     width: max(1, size - (boxed ? 12 : 2)),
                     height: max(1, size - (boxed ? 12 : 2)),

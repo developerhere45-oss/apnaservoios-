@@ -108,7 +108,69 @@ final class UserAppStore: ObservableObject {
         let available = Set(services.map(\.category))
         return ServiceCatalog.categories.filter { available.contains($0) }
     }
-    let cleaningTypes = ["Home Cleaning", "Deep Cleaning", "Bathroom Cleaning", "Room Cleaning"]
+    private var ruleFetch: Task<CustomerAppControlEnvelope?, Never>?
+    private var rulesUpdatedAt: Date?
+    private var fetchingPublishedConfig = false
+    private var publishedAt: Date?
+    private var activeScene = false
+    private var exploredServices = Set<String>()
+    private var explorationSeconds: TimeInterval = 0
+    private var explorationStart: TimeInterval?
+    private var assistanceTimer: Task<Void, Never>?
+
+    var assistanceEnabled: Bool {
+        profile.phone.count == 10 && defaults.bool(forKey: "assistance.optIn." + profile.phone)
+    }
+
+    func setAssistanceEnabled(_ enabled: Bool) {
+        guard profile.phone.count == 10 else { return }
+        defaults.set(enabled, forKey: "assistance.optIn." + profile.phone)
+        objectWillChange.send()
+        resetExploration()
+    }
+
+    func sceneActivityChanged(_ active: Bool) {
+        activeScene = active
+        if active {
+            scheduleAssistance()
+        } else {
+            if let started = explorationStart {
+                explorationSeconds += ProcessInfo.processInfo.systemUptime - started
+            }
+            explorationStart = nil
+            assistanceTimer?.cancel()
+            assistanceTimer = nil
+        }
+    }
+
+    private func resetExploration() {
+        assistanceTimer?.cancel()
+        assistanceTimer = nil
+        explorationStart = nil
+        explorationSeconds = 0
+        exploredServices.removeAll()
+    }
+
+    private func scheduleAssistance() {
+        guard activeScene, assistanceEnabled, !exploredServices.isEmpty, assistanceTimer == nil else { return }
+        let phone = profile.phone
+        let cooldownKey = "assistance.accepted." + phone
+        guard Date().timeIntervalSince1970 - defaults.double(forKey: cooldownKey) >= 7 * 86400 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        explorationStart = explorationStart ?? now
+        let remaining = max(0, 300 - explorationSeconds - (now - (explorationStart ?? now)))
+        assistanceTimer = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
+            guard let self, self.activeScene, self.assistanceEnabled, self.profile.phone == phone,
+                  !self.isBookingSubmitting, let start = self.explorationStart else { return }
+            let elapsed = self.explorationSeconds + ProcessInfo.processInfo.systemUptime - start
+            let ids = self.exploredServices.sorted()
+            do {
+                try await self.api.requestAssistance(serviceIDs: ids, elapsed: min(28_800_000, max(300_000, Int(elapsed * 1000))), token: self.apiToken)
+                self.defaults.set(Date().timeIntervalSince1970, forKey: cooldownKey)
+            } catch { /* A new visit can retry. Never replay a call request automatically. */ }
+        }
+    }
     let laundryServiceTypes = ["Wash & Fold", "Dry Cleaning", "Ironing", "Wash & Iron"]
     let laundryItems = [
         "T-Shirts", "Shirts", "Lowers / Track Pants", "Jeans", "Bed Sheet",
@@ -117,7 +179,7 @@ final class UserAppStore: ObservableObject {
     ]
     private let api = APIClient()
     private lazy var locationService = LocationService()
-    private let secureStore = SecureStore()
+    private let secureStore = SecureStore.shared
     private let defaults = UserDefaults.standard
     private let notificationService = AppNotificationService.shared
     private var bookingPollingTask: Task<Void, Never>?
@@ -267,10 +329,14 @@ final class UserAppStore: ObservableObject {
     }
 
     func refreshRemoteAppControl() async {
+        guard !fetchingPublishedConfig, publishedAt.map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
+        fetchingPublishedConfig = true
+        defer { fetchingPublishedConfig = false }
         do {
             let candidate = try await api.fetchPublishedAppConfiguration()
             guard isCompatibleAppControl(candidate) else { return }
             remoteAppControl = candidate
+            publishedAt = Date()
             if let data = try? JSONEncoder().encode(candidate) {
                 defaults.set(data, forKey: appControlCacheKey)
             }
@@ -294,14 +360,16 @@ final class UserAppStore: ObservableObject {
         bookings.filter { !["completed", "cancelled", "rejected"].contains($0.status) }
     }
 
-    var isOutsideGuwahatiServiceArea: Bool {
-        guard startupLocationPhase == .detected else { return false }
-        let current = CLLocation(latitude: profile.lat, longitude: profile.lng)
-        let guwahatiCenter = CLLocation(
-            latitude: AppConfig.defaultLatitude,
-            longitude: AppConfig.defaultLongitude
-        )
-        return current.distance(from: guwahatiCenter) / 1_000 > 35
+    private func matchingArea(lat: Double, lng: Double) -> ServiceArea? {
+        let point = CLLocation(latitude: lat, longitude: lng)
+        return remoteAppControl?.config.serviceAreas?.first { area in
+            area.enabled && point.distance(from: CLLocation(latitude: area.centerLat, longitude: area.centerLng)) <= area.radiusKm * 1000
+        }
+    }
+
+    var isOutsideServiceArea: Bool {
+        startupLocationPhase == .detected && remoteAppControl?.config.serviceAreas != nil
+            && matchingArea(lat: profile.lat, lng: profile.lng) == nil
     }
 
     func finishSplash() {
@@ -315,7 +383,7 @@ final class UserAppStore: ObservableObject {
             return false
         }
         do {
-            let token = try await firebaseUser.getIDToken(forcingRefresh: true)
+            let token = try await firebaseUser.getIDToken(forcingRefresh: false)
             let account = try await api.fetchCurrentUser(token: token)
             guard account.accountStatus != "deleted", account.accountStatus != "blocked" else {
                 logout()
@@ -358,7 +426,8 @@ final class UserAppStore: ObservableObject {
     }
 
     func navigate(_ target: UserScreen, remember: Bool = true) {
-        if remember, screen != target, screen != .splash {
+        guard screen != target else { return }
+        if remember, screen != .splash {
             previousScreens.append(screen)
         }
         screen = target
@@ -366,7 +435,7 @@ final class UserAppStore: ObservableObject {
     }
 
     func selectTab(_ target: UserScreen) {
-        guard [.home, .bookings, .profile].contains(target) else { return }
+        guard target != screen, [.home, .bookings, .profile].contains(target) else { return }
         previousScreens.removeAll()
         screen = target
         trackScreenView(target)
@@ -738,7 +807,6 @@ final class UserAppStore: ObservableObject {
                 self.startupLocationPhase = .failure
                 return
             }
-            try? await Task.sleep(nanoseconds: 650_000_000)
             guard !Task.isCancelled,
                   self.screen == .startupLocation,
                   self.startupLocationPhase == .detected else { return }
@@ -787,7 +855,6 @@ final class UserAppStore: ObservableObject {
                 self.profile.address = address
                 await self.syncUserProfile()
             }
-            try? await Task.sleep(nanoseconds: 650_000_000)
             guard !Task.isCancelled,
                   screen == .startupLocation,
                   startupLocationPhase == .detected else { return }
@@ -810,21 +877,17 @@ final class UserAppStore: ObservableObject {
         Task {
             // Ask for booking notifications only after the location prompt has
             // completed so iOS never has two permission dialogs competing.
-            await requestRequiredNotificationPermission()
             await openPendingNotificationDeepLinkIfNeeded()
         }
     }
 
-    private func requestRequiredNotificationPermission() async {
-        let granted = await notificationService.requestPermissionIfNeeded()
-        guard granted else { return }
-        let token = await notificationService.refreshFCMToken()
-        guard !token.isEmpty, isLoggedIn else { return }
-        try? await api.saveFCMToken(token, token: apiToken)
-    }
-
     func openService(_ service: ServiceItem) {
+        let origin = screen
         selectedService = service
+        if assistanceEnabled {
+            exploredServices.insert(service.id)
+            scheduleAssistance()
+        }
         Task {
             await api.trackUserActivity(
                 event: "service_clicked",
@@ -837,18 +900,19 @@ final class UserAppStore: ObservableObject {
         }
         Task {
             await refreshAppControl()
-            guard selectedService.id == service.id else { return }
+            guard screen == origin, selectedService.id == service.id else { return }
             openServiceUsingCurrentControl(service)
         }
     }
 
     func refreshAppControl() async {
-        do {
-            let response = try await api.fetchCustomerAppControl()
+        guard rulesUpdatedAt.map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
+        if let ruleFetch { _ = await ruleFetch.value; return }
+        let task = Task { @MainActor () -> CustomerAppControlEnvelope? in
+            guard let response = try? await api.fetchCustomerAppControl() else { return nil }
+            rulesUpdatedAt = Date()
             appControlMode = response.config.appStatus.mode
-            serviceRules = Dictionary(uniqueKeysWithValues: response.config.services.map { key, value in
-                (Self.normalizedServiceKey(key), value)
-            })
+            serviceRules = Dictionary(response.config.services.map { (Self.normalizedServiceKey($0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
             let welcome = response.config.support.welcomeMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             if supportTicketId.isEmpty,
                supportMessages.count == 1,
@@ -856,9 +920,11 @@ final class UserAppStore: ObservableObject {
                !welcome.isEmpty {
                 supportMessages[0].message = welcome
             }
-        } catch {
-            // Keep the last known safe config when a refresh temporarily fails.
+            return response
         }
+        ruleFetch = task
+        _ = await task.value
+        ruleFetch = nil
     }
 
     private func openServiceUsingCurrentControl(_ service: ServiceItem, commercial: Bool = false) {
@@ -927,10 +993,11 @@ final class UserAppStore: ObservableObject {
         floor = ""
         room = ""
         landmark = ""
-        city = AppConfig.defaultCity
-        state = "Assam"
+        city = matchingArea(lat: profile.lat, lng: profile.lng)?.name ?? ""
+        state = ""
         pinCode = ""
-        selectedCleaningType = "Home Cleaning"
+        bookingRequestID = ""
+        selectedCleaningType = CleaningPackage.all[0].name
         selectedLaundryServiceType = "Wash & Fold"
         selectedLaundryItems = [:]
         navigate(.booking)
@@ -1048,6 +1115,14 @@ final class UserAppStore: ObservableObject {
 
     func confirmBooking() {
         guard !isBookingSubmitting else { return }
+        guard !draft.isScheduled || draft.availableSlots.contains(draft.visitSlot) else {
+            toastMessage = "Choose an available visit date and time."
+            return
+        }
+        guard draft.requestedPartnerID.trimmingCharacters(in: .whitespacesAndNewlines).count <= 80 else {
+            toastMessage = "Check the partner ID before continuing."
+            return
+        }
         guard isLoggedIn, !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             previousScreens.removeAll()
             screen = .login
@@ -1065,21 +1140,51 @@ final class UserAppStore: ObservableObject {
         networkDraft.problem = issue
         networkDraft.address = address
         let service = selectedService
+        if service.id == "cleaning" {
+            networkDraft.cleaningPrice = CleaningPackage.all.first { $0.name == selectedCleaningType }?.price
+        }
+        let manual = addressMode == .manual
         let customer = profile
-        let requestID = bookingRequestID.isEmpty ? "IOS-\(UUID().uuidString)" : bookingRequestID
+        let requestID: String
+        if bookingRequestID.isEmpty {
+            let parts = BookingDraft.serviceCalendar.dateComponents([.year, .month, .day], from: Date())
+            let day = String(format: "%04d%02d%02d", parts.year!, parts.month!, parts.day!)
+            let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+            let suffix = String((0..<8).map { _ in alphabet.randomElement()! })
+            requestID = "ASB-\(day)-\(suffix)"
+        } else {
+            requestID = bookingRequestID
+        }
         bookingRequestID = requestID
         Task {
             do {
+                defer { isBookingSubmitting = false }
+                if manual {
+                    guard let point = await locationService.coordinate(for: address) else {
+                        toastMessage = "Could not locate this address. Check the PIN and city or use current location."
+                        return
+                    }
+                    networkDraft.lat = point.latitude
+                    networkDraft.lng = point.longitude
+                }
+                guard screen == .confirm, profile == customer, bookingRequestID == requestID else { return }
+                let area = matchingArea(lat: networkDraft.lat, lng: networkDraft.lng)
+                if remoteAppControl?.config.serviceAreas != nil && area == nil {
+                    toastMessage = "Service is currently unavailable at this address."
+                    return
+                }
                 let liveBooking = try await api.createBooking(
                     service: service,
                     draft: networkDraft,
                     profile: customer,
-                    city: city,
+                    city: manual ? city : (area?.name ?? city),
                     fcmToken: notificationService.fcmToken,
                     requestID: requestID,
                     commercial: isCommercialBooking,
                     token: apiToken
                 )
+                guard profile.phone == customer.phone, bookingRequestID == requestID else { return }
+                resetExploration()
                 latestBooking = liveBooking
                 upsertBooking(liveBooking)
                 bookingChatMessages = [
@@ -1248,7 +1353,7 @@ final class UserAppStore: ObservableObject {
                     message: counterOfferMessage.trimmingCharacters(in: .whitespacesAndNewlines),
                     token: apiToken
                 )
-                latestBooking = updated
+                if current != updated { latestBooking = updated }
                 upsertBooking(updated)
                 toastMessage = "Counter offer sent to the partner."
                 await refreshBookings()
@@ -1689,6 +1794,8 @@ final class UserAppStore: ObservableObject {
     }
 
     func logout() {
+        resetExploration()
+        bookingRequestID = ""
         stopBookingPolling()
         bookingLocationTask?.cancel()
         bookingLocationTask = nil
@@ -1757,14 +1864,20 @@ final class UserAppStore: ObservableObject {
         isRefreshingBookings = true
         defer { isRefreshingBookings = false }
         do {
-            let previousStatuses = Dictionary(uniqueKeysWithValues: bookings.map { ($0.id, $0.status) })
-            let liveBookings = try await api.fetchUserBookings(token: apiToken)
+            let token = apiToken
+            let liveBookings = try await api.fetchUserBookings(token: token)
+            guard token == apiToken, !Task.isCancelled else { return }
+            let previousStatuses = Dictionary(bookings.map { ($0.id, $0.status) }, uniquingKeysWith: { first, _ in first })
             // Keep a just-created local booking while a read replica catches up.
-            var merged = liveBookings
-            for cached in bookings where !merged.contains(where: { $0.id == cached.id || $0.bookingCode == cached.bookingCode }) {
-                merged.append(cached)
-            }
-            bookings = merged.sorted { $0.createdAtMillis > $1.createdAtMillis }
+            var ids = Set<String>()
+            var codes = Set<String>()
+            let merged = (liveBookings + bookings).filter { booking in
+                guard !ids.contains(booking.id), booking.bookingCode.isEmpty || !codes.contains(booking.bookingCode) else { return false }
+                ids.insert(booking.id)
+                codes.insert(booking.bookingCode)
+                return true
+            }.sorted { $0.createdAtMillis > $1.createdAtMillis }
+            if bookings != merged { bookings = merged }
             for booking in liveBookings {
                 if let previous = previousStatuses[booking.id], previous != booking.status {
                     recordBookingStatusNotification(booking, previousStatus: previous)
@@ -1788,7 +1901,8 @@ final class UserAppStore: ObservableObject {
         do {
             let previousStatus = booking.status
             let live = try await api.getBooking(booking.id, token: apiToken)
-            latestBooking = live
+            guard !Task.isCancelled, latestBooking?.id == booking.id else { return }
+            if live != latestBooking { latestBooking = live }
             upsertBooking(live)
             if previousStatus != live.status {
                 recordBookingStatusNotification(live, previousStatus: previousStatus)
@@ -1800,8 +1914,7 @@ final class UserAppStore: ObservableObject {
     }
 
     func startBookingPolling() {
-        bookingPollingTask?.cancel()
-        guard latestBooking != nil else { return }
+        guard activeScene, bookingPollingTask == nil, latestBooking != nil else { return }
         bookingPollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshLatestBooking()
@@ -1811,7 +1924,7 @@ final class UserAppStore: ObservableObject {
                 }
                 try? await Task.sleep(nanoseconds: AppConfig.bookingStatusRefreshSeconds)
             }
-            self?.bookingPollingTask = nil
+            if !Task.isCancelled { self?.bookingPollingTask = nil }
         }
     }
 
@@ -1835,7 +1948,7 @@ final class UserAppStore: ObservableObject {
 
     private func upsertBooking(_ booking: Booking) {
         if let index = bookings.firstIndex(where: { $0.id == booking.id }) {
-            bookings[index] = booking
+            if bookings[index] != booking { bookings[index] = booking }
         } else {
             bookings.insert(booking, at: 0)
         }

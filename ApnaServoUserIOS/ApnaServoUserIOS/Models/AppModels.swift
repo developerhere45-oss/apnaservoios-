@@ -297,6 +297,15 @@ struct RemoteAppConfiguration: Codable {
     let booking: RemoteBooking
     let features: [String: RemoteFeature]
     let services: [String: RemoteServiceAvailability]
+    let serviceAreas: [ServiceArea]?
+}
+
+struct ServiceArea: Codable {
+    let name: String
+    let enabled: Bool
+    let centerLat: Double
+    let centerLng: Double
+    let radiusKm: Double
 }
 
 struct RemoteAppStatus: Codable { let mode: String }
@@ -389,6 +398,40 @@ struct UserProfile: Codable, Hashable {
     }
 }
 
+struct CleaningPackage: Identifiable {
+    let id: String
+    let name: String
+    let duration: String
+    let price: Int
+    let originalPrice: Int
+    let includes: [String]
+    let excludes: [String]
+
+    static let all = [
+        CleaningPackage(id: "festive_home_help", name: "Festive Home Help", duration: "1.5 hrs", price: 199, originalPrice: 0,
+                        includes: ["General tidying & dusting", "Surface wipe-down", "Waste collection", "Floor sweeping & mopping"],
+                        excludes: ["Deep scrubbing", "Appliance cleaning", "Laundry", "Outside-premises work"]),
+        CleaningPackage(id: "hourly_cleaning", name: "Hourly Cleaning Service", duration: "", price: 79, originalPrice: 99,
+                        includes: ["General room cleaning", "Dusting surfaces", "Floor sweeping & mopping", "Waste disposal"],
+                        excludes: ["Deep scrubbing", "Bathroom cleaning", "Kitchen appliances", "Laundry"]),
+        CleaningPackage(id: "packing_unpacking", name: "Packing & Unpacking", duration: "", price: 59, originalPrice: 79,
+                        includes: ["Box packing with care", "Labelling boxes", "Unpacking & arranging", "Waste disposal after unpacking"],
+                        excludes: ["Furniture assembly", "Heavy lifting beyond standard items", "Electrical connections", "Painting or repairs"]),
+        CleaningPackage(id: "kitchen_cleaning", name: "Kitchen Cleaning", duration: "", price: 79, originalPrice: 99,
+                        includes: ["Counter & slab wipe-down", "Sink scrubbing", "Stovetop cleaning", "Cabinet exterior wipe", "Floor mopping"],
+                        excludes: ["Inside cabinet cleaning", "Chimney or exhaust deep clean", "Appliance interior cleaning", "Pest treatment"]),
+        CleaningPackage(id: "fridge_cleaning", name: "Fridge Cleaning", duration: "", price: 59, originalPrice: 0,
+                        includes: ["Interior shelf & drawer wipe", "Door seal cleaning", "Exterior surface wipe", "Odour removal"],
+                        excludes: ["Repair or servicing", "Gas refilling", "Electrical work", "Freezer deep defrost"]),
+        CleaningPackage(id: "kitchen_prep", name: "Kitchen Prep", duration: "", price: 119, originalPrice: 159,
+                        includes: ["Vegetable & ingredient prep", "Basic chopping & sorting", "Counter setup", "Utensil arrangement"],
+                        excludes: ["Cooking", "Grocery shopping", "Appliance operation", "Serving or plating"]),
+        CleaningPackage(id: "bathroom_cleaning", name: "Bathroom Cleaning", duration: "", price: 79, originalPrice: 99,
+                        includes: ["Toilet scrubbing & disinfection", "Sink & tap cleaning", "Floor scrubbing", "Mirror & surface wipe", "Waste bin emptying"],
+                        excludes: ["Plumbing repairs", "Tile re-grouting", "Pest treatment", "Exhaust fan servicing"])
+    ]
+}
+
 struct BookingDraft: Hashable {
     var problem = ""
     var address = ""
@@ -396,6 +439,36 @@ struct BookingDraft: Hashable {
     var lat = AppConfig.defaultLatitude
     var lng = AppConfig.defaultLongitude
     var hasLocation = false
+    var isScheduled = false
+    var visitDate = Date()
+    var visitSlot = ""
+    var requestedPartnerID = ""
+    var cleaningPrice: Int?
+
+    static var serviceCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Kolkata")!
+        return calendar
+    }
+
+    var scheduledDateLabel: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = Self.serviceCalendar.timeZone
+        formatter.dateFormat = "dd MMM yyyy"
+        return formatter.string(from: visitDate)
+    }
+
+    var availableSlots: [String] {
+        let calendar = Self.serviceCalendar
+        let slots = [(9, "09:00 AM - 11:00 AM"), (10, "10:00 AM - 12:00 PM"),
+                     (12, "12:00 PM - 02:00 PM"), (14, "02:00 PM - 04:00 PM")]
+        return slots.compactMap { hour, label in
+            guard let start = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: visitDate),
+                  start > Date() else { return nil }
+            return label
+        }
+    }
 
 }
 

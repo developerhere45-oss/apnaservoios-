@@ -36,7 +36,7 @@ enum APIError: LocalizedError {
     }
 }
 
-final class APIClient {
+actor APIClient {
     private var activeBaseURL: URL
     private let baseURLs: [URL]
     private let session: URLSession
@@ -205,9 +205,14 @@ final class APIClient {
     }
 
     func createBooking(service: ServiceItem, draft: BookingDraft, profile: UserProfile, city: String, fcmToken: String, requestID: String, commercial: Bool, token: String) async throws -> Booking {
-        let amount = service.price
+        let amount = draft.cleaningPrice ?? service.price
         let body: [String: Any] = [
+            "bookingId": requestID,
             "bookingCode": requestID,
+            "bookingType": draft.isScheduled ? "scheduled" : "instant",
+            "scheduledDate": draft.isScheduled ? draft.scheduledDateLabel : "",
+            "scheduledSlot": draft.isScheduled ? draft.visitSlot : "",
+            "requestedPartnerId": draft.requestedPartnerID.trimmingCharacters(in: .whitespacesAndNewlines),
             "serviceCategory": service.id,
             "serviceName": service.name,
             "serviceTier": draft.tier.rawValue,
@@ -348,6 +353,13 @@ final class APIClient {
         let _: EmptyResponse? = try? await request(path: "/bookings/\(bookingId)/chat/seen", method: "PATCH", token: token, body: [:])
     }
 
+    func requestAssistance(serviceIDs: [String], elapsed: Int, token: String) async throws {
+        let _: EmptyResponse = try await request(path: "/users/engagement/assistance-call", method: "POST", token: token, body: [
+            "event": "five_minute_service_exploration", "platform": "ios", "consent": true,
+            "serviceIds": serviceIDs, "uniqueServiceCount": serviceIDs.count, "foregroundEngagementMs": elapsed
+        ])
+    }
+
     func fetchCustomerAppControl() async throws -> CustomerAppControlEnvelope {
         try await publicRequest(
             path: "/app-control/config?app=customer&platform=ios&audience=users",
@@ -379,7 +391,8 @@ final class APIClient {
                 if let firebaseUser = Auth.auth().currentUser {
                     do {
                         requestToken = try await firebaseUser.getIDToken(forcingRefresh: true)
-                        SecureStore().set(requestToken, for: "user_api_token")
+                        guard Auth.auth().currentUser?.uid == firebaseUser.uid else { throw APIError.missingToken }
+                        SecureStore.shared.replaceToken(requestToken, ifCurrent: resolvedToken)
                         let value: T = try await execute(baseURL: baseURL, path: path, method: method, token: requestToken, body: body)
                         activeBaseURL = baseURL
                         return value
@@ -450,6 +463,16 @@ final class APIClient {
             throw APIError.badResponse("Backend response invalid.")
         }
         guard (200..<300).contains(http.statusCode) else {
+            if path.hasPrefix("/otp/") {
+                let message: String
+                switch http.statusCode {
+                case 429: message = "Too many attempts. Please wait before trying again."
+                case 400, 401, 403, 404, 410, 422:
+                    message = path == "/otp/verify" ? "Check your code or request a new OTP." : "Unable to send an OTP. Check your number and try again."
+                default: message = "OTP service is temporarily unavailable. Please try again shortly."
+                }
+                throw APIError.badResponse(message)
+            }
             if http.statusCode == 401 {
                 throw APIError.unauthorized("Your session has expired. Please sign in again.")
             }
@@ -516,9 +539,21 @@ final class APIClient {
 }
 
 final class SecureStore {
+    static let shared = SecureStore()
+    private let lock = NSLock()
+    private var cached: [String: String] = [:]
+
+    func replaceToken(_ token: String, ifCurrent old: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if cached["user_api_token"] == old { write(token, for: "user_api_token") }
+    }
     private let service = "com.apnaservo.userios.secure"
 
     func string(for key: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if let value = cached[key] { return value }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -529,25 +564,37 @@ final class SecureStore {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        let value = String(data: data, encoding: .utf8) ?? ""
+        cached[key] = value
+        return value
     }
 
     func set(_ value: String, for key: String) {
-        let deleteQuery: [String: Any] = [
+        lock.lock()
+        defer { lock.unlock() }
+        write(value, for: key)
+    }
+
+    private func write(_ value: String, for key: String) {
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
-        guard let data = value.data(using: .utf8) else { return }
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        SecItemAdd(addQuery as CFDictionary, nil)
+        guard !value.isEmpty else {
+            cached[key] = ""
+            SecItemDelete(query as CFDictionary)
+            return
+        }
+        if cached[key] == value { return }
+        let changes: [String: Any] = [kSecValueData as String: Data(value.utf8)]
+        var status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query.merging(changes) { _, new in new }
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        if status == errSecSuccess { cached[key] = value }
     }
 }
 

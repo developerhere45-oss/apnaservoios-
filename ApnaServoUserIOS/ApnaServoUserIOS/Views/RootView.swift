@@ -29,11 +29,12 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.2), value: networkMonitor.isOffline)
         .tint(store.remotePrimaryColor)
         .task {
-            let startedAt = Date()
+            store.sceneActivityChanged(scenePhase == .active)
             store.configureAppServices()
             // Marketing/configuration is non-critical. Never hold the launch
             // screen while waiting for it; the bundled UI is a safe fallback.
             Task { await store.refreshRemoteAppControl() }
+            Task { await store.refreshAppControl() }
             let restored: Bool
             if store.screen == .splash {
                 restored = await store.restoreAuthenticatedSession()
@@ -41,14 +42,6 @@ struct RootView: View {
                 restored = false
             }
 
-            // Keep the branded loader visible long enough to feel intentional,
-            // while the session, cached configuration and initial data prepare
-            // behind it. It does not run again when switching tabs.
-            let minimumDuration: TimeInterval = 2.4
-            let remaining = minimumDuration - Date().timeIntervalSince(startedAt)
-            if remaining > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-            }
             if !restored && store.screen == .splash {
                 store.finishSplash()
             }
@@ -70,7 +63,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $store.showSettingsSheet) {
             ProfileSettingsSheet()
-                .presentationDetents([.height(360)])
+                .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $store.showEditProfileSheet) {
             EditProfileSheet()
@@ -81,14 +74,16 @@ struct RootView: View {
                 .presentationDetents([.large])
         }
         .onChange(of: scenePhase) { phase in
+            store.sceneActivityChanged(phase == .active)
             guard phase == .active else {
                 store.stopBookingPolling()
                 return
             }
             Task {
-                await store.refreshRemoteAppControl()
-                await store.refreshBookings()
-                await store.refreshNotifications()
+                async let config: Void = store.refreshRemoteAppControl()
+                async let bookings: Void = store.refreshBookings()
+                async let notifications: Void = store.refreshNotifications()
+                _ = await (config, bookings, notifications)
                 if let booking = store.latestBooking,
                    !["completed", "cancelled", "rejected"].contains(booking.status) {
                     store.startBookingPolling()
@@ -211,10 +206,16 @@ struct ProfileSettingsSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
-            Text("Notifications are requested only when you choose to enable booking updates.")
+            Text("Receive booking confirmations, partner updates and messages. You can manage these alerts in iPhone Settings.")
                 .font(.system(size: 12))
                 .foregroundStyle(AppTheme.muted)
             Divider()
+            if store.profile.phone.count == 10 {
+                Toggle("AI help calls", isOn: Binding(get: { store.assistanceEnabled }, set: store.setAssistanceEnabled))
+                Text("Allow our AI assistant to call your verified number if you explore services without booking.")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.muted)
+            }
             Button("Close") { store.showSettingsSheet = false }
                 .outlineCTA()
             Spacer()

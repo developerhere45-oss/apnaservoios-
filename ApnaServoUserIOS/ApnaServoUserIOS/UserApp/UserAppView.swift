@@ -10,7 +10,7 @@ struct UserAppView: View {
         ZStack(alignment: .bottom) {
             screenContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .transition(.identity)
 
             if showsFloatingFooter, let booking = store.latestBooking {
                 FloatingBookingFooter(booking: booking)
@@ -864,7 +864,7 @@ struct HomeScreen: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color(hex: UInt32(notice.backgroundColor.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? 0xfff8f9))
                         }
-                        if store.isOutsideGuwahatiServiceArea {
+                        if store.isOutsideServiceArea {
                             OutsideServiceAreaBanner()
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
@@ -1012,7 +1012,7 @@ private struct OutsideServiceAreaBanner: View {
                 Text("Attention")
                     .font(.system(size: 14, weight: .black))
                     .foregroundStyle(Color(hex: 0x6D4100))
-                Text("ApnaServo is currently available only in Guwahati. We'll be available in your area soon.")
+                Text("Your current location is outside our service areas. Choose an address within a supported area to book.")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color(hex: 0x765522))
                     .fixedSize(horizontal: false, vertical: true)
@@ -2233,6 +2233,22 @@ struct BookingDetailsScreen: View {
                     } else if store.selectedService.id == "laundry" {
                         LaundryBookingOptionsCard()
                     }
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Schedule a visit", isOn: $store.draft.isScheduled)
+                        if store.draft.isScheduled {
+                            DatePicker("Visit date", selection: $store.draft.visitDate, in: Date()..., displayedComponents: .date)
+                                .environment(\.timeZone, BookingDraft.serviceCalendar.timeZone)
+                            Picker("Time slot", selection: $store.draft.visitSlot) {
+                                Text("Choose a time").tag("")
+                                ForEach(store.draft.availableSlots, id: \.self) { Text($0).tag($0) }
+                            }
+                            .onChange(of: store.draft.visitDate) { _ in store.draft.visitSlot = "" }
+                        }
+                        TextField("Preferred partner ID (optional)", text: $store.draft.requestedPartnerID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    .androidCard()
                     ProblemDetailsCard()
                     AddressSelectionCard()
                     Button("Confirm Booking") {
@@ -2259,45 +2275,38 @@ struct CleaningBookingOptionsCard: View {
             Text("Choose the type of cleaning service you need")
                 .font(.system(size: 11))
                 .foregroundStyle(AppTheme.muted)
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                ForEach(store.cleaningTypes, id: \.self) { type in
+            ForEach(CleaningPackage.all) { package in
+                VStack(alignment: .leading, spacing: 8) {
                     Button {
-                        store.selectedCleaningType = type
+                        store.selectedCleaningType = package.name
                     } label: {
-                        VStack(spacing: 7) {
-                            AndroidAssetImage(name: cleaningAsset(type), contentMode: .fit)
-                                .frame(height: 62)
-                            Text(type)
-                                .font(.system(size: 11, weight: .black))
-                                .foregroundStyle(AppTheme.ink)
-                                .multilineTextAlignment(.center)
-                                .frame(minHeight: 30)
+                        HStack {
+                            Image(systemName: store.selectedCleaningType == package.name ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(AppTheme.booking)
+                            VStack(alignment: .leading) {
+                                Text(package.name).font(.headline)
+                                if !package.duration.isEmpty { Text(package.duration).font(.caption) }
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing) {
+                                Text("₹\(package.price)").font(.headline)
+                                if package.originalPrice > 0 { Text("₹\(package.originalPrice)").strikethrough().font(.caption) }
+                            }
                         }
-                        .padding(8)
-                        .frame(maxWidth: .infinity)
-                        .background(
-                            store.selectedCleaningType == type ? AppTheme.bookingSoft : AppTheme.surface,
-                            in: RoundedRectangle(cornerRadius: 14)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14)
-                                .stroke(store.selectedCleaningType == type ? AppTheme.booking : AppTheme.line, lineWidth: 1)
-                        )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    DisclosureGroup("What's included") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(package.includes.joined(separator: ", "))
+                            Text("Excluded: " + package.excludes.joined(separator: ", "))
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.font(.footnote)
+                    Divider()
                 }
             }
         }
         .androidCard(padding: 16, radius: 20)
-    }
-
-    private func cleaningAsset(_ type: String) -> String {
-        switch type {
-        case "Deep Cleaning": return "cleaning_type_deep_art"
-        case "Bathroom Cleaning": return "cleaning_type_bathroom_art"
-        case "Room Cleaning": return "cleaning_type_room_art"
-        default: return "cleaning_type_home_art"
-        }
     }
 }
 
@@ -2694,6 +2703,10 @@ struct BookingConfirmScreen: View {
                         summaryRow("Customer", store.profile.name)
                         if !store.profile.phone.isEmpty { summaryRow("Contact", store.profile.phone) }
                         if !store.profile.email.isEmpty { summaryRow("Email", store.profile.email) }
+                        summaryRow("Visit", store.draft.isScheduled ? "\(store.draft.scheduledDateLabel) · \(store.draft.visitSlot)" : "As soon as available")
+                        if !store.draft.requestedPartnerID.isEmpty {
+                            summaryRow("Requested partner", store.draft.requestedPartnerID)
+                        }
                         summaryRow("Service Tier", store.draft.tier.rawValue)
                         summaryRow("Booking Charge", "No upfront charge")
                     }
@@ -3517,7 +3530,6 @@ private extension View {
             .padding(16)
             .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 18))
             .overlay(RoundedRectangle(cornerRadius: 18).stroke(AppTheme.line, lineWidth: 1))
-            .shadow(color: Color.black.opacity(0.04), radius: 7, y: 3)
     }
 
     func flowActionStyle(color: Color) -> some View {
@@ -3627,14 +3639,13 @@ struct BookingHistoryCard: View {
                     .fill(statusColor(booking.status))
                     .frame(width: 5)
                     .clipShape(Capsule())
-                ServiceLogo(service: ServiceCatalog.service(id: booking.serviceCategory), size: 54)
+                ServiceLogo(service: ServiceCatalog.service(id: booking.serviceCategory), size: 54, boxed: false)
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(booking.serviceName)
                             .font(.system(size: 15, weight: .black))
                             .foregroundStyle(AppTheme.ink)
-                            .lineLimit(1)
-                        Spacer()
+                            .fixedSize(horizontal: false, vertical: true)
                         StatusChip(status: booking.status)
                     }
                     Text(booking.displayId)
@@ -3643,10 +3654,10 @@ struct BookingHistoryCard: View {
                     Text(booking.address)
                         .font(.system(size: 12))
                         .foregroundStyle(AppTheme.muted)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .androidCard(padding: 12, radius: 18, border: AppTheme.line, shadow: 2)
+            .androidCard(padding: 12, radius: 18, border: AppTheme.line, shadow: 0)
         }
         .buttonStyle(.plain)
     }
